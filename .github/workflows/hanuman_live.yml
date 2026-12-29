@@ -1,0 +1,106 @@
+name: Hanuman 24x7 YouTube Live
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Stream duration in minutes (max 345)"
+        required: false
+        default: "345"
+        type: string
+  schedule:
+    # 4 daily slots = 24 hours coverage (UTC -> IST = UTC+5:30)
+    # 00:00 UTC (05:30 AM IST), 06:00 UTC (11:30 AM IST),
+    # 12:00 UTC (05:30 PM IST), 18:00 UTC (11:30 PM IST)
+    - cron: "0 0 * * *"
+    - cron: "0 6 * * *"
+    - cron: "0 12 * * *"
+    - cron: "0 18 * * *"
+
+concurrency:
+  group: hanuman-yt-live
+  cancel-in-progress: true
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Stream Key Secret
+        env:
+          YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY }}
+        run: |
+          if [ -z "$YT_STREAM_KEY" ]; then
+            echo "ERROR: YT_STREAM_KEY secret is missing. Add it in Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          echo "YT_STREAM_KEY secret is present."
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Download Master Video from Release (or VIDEO_URL secret)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VIDEO_URL: ${{ secrets.VIDEO_URL }}
+          RELEASE_TAG: ${{ vars.RELEASE_TAG || 'live-v1' }}
+          ASSET_NAME: ${{ vars.ASSET_NAME || 'Hanuman_24x7_Live_Master_1080p.mp4' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VIDEO_URL" ]; then
+            echo "Downloading video from VIDEO_URL..."
+            curl -fSL -o "$ASSET_NAME" "$VIDEO_URL"
+          else
+            echo "Downloading $ASSET_NAME from release $RELEASE_TAG in $REPO..."
+            gh release download "$RELEASE_TAG" \
+              --repo "$REPO" \
+              --pattern "$ASSET_NAME" \
+              --output "$ASSET_NAME" \
+              --clobber
+          fi
+          ls -lh "$ASSET_NAME"
+          ffprobe -v error -show_entries format=duration,size -of default=noprint_wrappers=1 "$ASSET_NAME"
+
+      - name: Stream to YouTube Live (Auto-Reconnect Loop)
+        env:
+          YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY }}
+          RTMP_SERVER: ${{ vars.RTMP_URL || 'rtmp://a.rtmp.youtube.com/live2' }}
+          ASSET_NAME: ${{ vars.ASSET_NAME || 'Hanuman_24x7_Live_Master_1080p.mp4' }}
+          DUR_MIN: ${{ inputs.duration_minutes || '345' }}
+        run: |
+          set +x
+          MAX_MIN=345
+          if ! [[ "$DUR_MIN" =~ ^[0-9]+$ ]] || [ "$DUR_MIN" -lt 1 ]; then
+            DUR_MIN=$MAX_MIN
+          fi
+          if [ "$DUR_MIN" -gt "$MAX_MIN" ]; then
+            DUR_MIN=$MAX_MIN
+          fi
+          END_TS=$(( $(date +%s) + DUR_MIN * 60 ))
+          echo "Streaming $ASSET_NAME for up to ${DUR_MIN} minutes (zero-CPU -c copy)..."
+
+          while [ "$(date +%s)" -lt "$END_TS" ]; do
+            REM=$(( END_TS - $(date +%s) ))
+            if [ "$REM" -lt 15 ]; then
+              break
+            fi
+            echo "[$(date -u '+%H:%M:%S UTC')] Connecting FFmpeg RTMP (remaining ${REM}s)..."
+            ffmpeg -nostdin -loglevel warning \
+              -t "$REM" \
+              -re -stream_loop -1 -i "$ASSET_NAME" \
+              -c copy \
+              -flvflags no_duration_filesize \
+              -f flv "${RTMP_SERVER}/${YT_STREAM_KEY}" || true
+
+            if [ "$(date +%s)" -lt "$END_TS" ]; then
+              echo "[$(date -u '+%H:%M:%S UTC')] Disconnected. Reconnecting in 5s..."
+              sleep 5
+            fi
+          done
+          echo "[$(date -u '+%H:%M:%S UTC')] Session finished cleanly."
